@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 
 import requests
 from django.http import HttpRequest
+from sentry.auth.exceptions import IdentityNotValid
 from sentry.auth.provider import MigratingIdentityId
 from sentry.auth.providers.oauth2 import OAuth2Callback, OAuth2Login, OAuth2Provider
 from sentry.auth.services.auth.model import RpcAuthProvider
@@ -16,13 +18,21 @@ from .constants import (
     CLIENT_ID,
     CLIENT_SECRET,
     DATA_VERSION,
+    GROUP_MAPPING_FILE,
+    GROUP_MAPPING_INLINE,
+    GROUP_SYNC_ENABLED,
+    GROUPS_CLAIM_SOURCE,
+    GROUPS_STATE_KEY,
     PROVIDER_NAME,
     SCOPE,
     TOKEN_ENDPOINT,
     USERINFO_ENDPOINT,
     USERINFO_NAME_CLAIM,
 )
+from .exceptions import GroupSyncConfigurationError, GroupSyncError
 from .views import FetchUser, oidc_configure_view
+
+logger = logging.getLogger("sentry.auth.oidc")
 
 
 class OIDCLogin(OAuth2Login):
@@ -121,10 +131,284 @@ class OIDCProvider(OAuth2Provider):
         # account-unique sub key.
         user_id = MigratingIdentityId(id=user_data["sub"], legacy_id=user_data["email"])
 
-        return {
+        identity = {
             "id": user_id,
             "email": user_info.get("email"),
             "name": user_info.get(USERINFO_NAME_CLAIM),
             "data": self.get_oauth_data(data),
             "email_verified": user_info.get("email_verified"),
         }
+
+        if GROUP_SYNC_ENABLED:
+            # Imported lazily: with the feature disabled the group-sync
+            # module (and its Sentry dependencies) stay unloaded.
+            from . import group_sync
+
+            # Validate the mapping and the groups claim up front. Any problem
+            # here rejects the interactive login with a user-facing message
+            # (IdentityNotValid renders the pipeline error screen); the
+            # detailed reason is kept in the logs. The actual membership sync
+            # runs once the identity and the organization membership are
+            # established.
+            try:
+                groups = group_sync.resolve_groups_for_login(
+                    id_token_payload=user_data,
+                    userinfo=user_info,
+                    access_token=bearer_token,
+                )
+                _bind_groups_to_pipeline_state(self, groups)
+                # Re-loading the mapping here surfaces a missing or corrupt
+                # mapping file to the user at login time instead
+                # of only in the logs of a later sync.
+                mapping = group_sync.load_group_mapping(GROUP_MAPPING_FILE, GROUP_MAPPING_INLINE)
+            except GroupSyncError as exc:
+                logger.error("group-sync rejected the login: %s", exc)
+                raise IdentityNotValid(
+                    "The login was rejected because group-based access "
+                    "synchronization failed. Please contact your "
+                    "organization administrator."
+                ) from exc
+
+            if mapping.deny_unmapped and not group_sync.has_matching_org_role(mapping, groups):
+                # Explicit access denial by the mapping: none of the user's
+                # groups maps to an organization role.
+                logger.info(
+                    "group-sync denied the login: denyUnmapped is set and none of the "
+                    "user's groups %s matches an orgRoles entry",
+                    group_sync.describe_groups(groups),
+                )
+                raise IdentityNotValid(
+                    "Your user's identity provider groups do not grant access to "
+                    "this Sentry installation. Please contact your organization "
+                    "administrator."
+                )
+        return identity
+
+    def get_oauth_data(self, payload):
+        data = super().get_oauth_data(payload)
+        if GROUP_SYNC_ENABLED and GROUPS_CLAIM_SOURCE == "id_token" and payload.get("id_token"):
+            # Keep the id token on the identity so the periodic identity
+            # refresh can re-resolve the groups claim without it being
+            # available anywhere else.
+            data["id_token"] = payload["id_token"]
+        return data
+
+    def update_identity(self, new_data, current_data):
+        # Hook used by Sentry once the identity and the organization
+        # membership are (re-)established during a login; run the group sync
+        # then, if we carried the resolved groups in the pipeline state.
+        base_update_identity = getattr(super(), "update_identity", None)
+        data = (
+            base_update_identity(new_data, current_data)
+            if base_update_identity is not None
+            else new_data
+        )
+        _run_login_group_sync(self)
+        return data
+
+    def refresh_identity(self, auth_identity):
+        super().refresh_identity(auth_identity)
+        if not GROUP_SYNC_ENABLED:
+            return
+
+        # A sync failure (missing mapping, missing claim, unreachable JWKS,
+        # ...) must not invalidate the identity: the token itself was
+        # refreshed successfully, so only the sync is skipped and logged.
+        # The single deliberate exception is an explicit denyUnmapped
+        # rejection, which invalidates the identity on purpose.
+        try:
+            _run_refresh_group_sync(self, auth_identity)
+        except IdentityNotValid:
+            raise
+        except GroupSyncError as exc:
+            logger.warning(
+                "group-sync skipped during identity refresh (auth identity %s): %s",
+                auth_identity.id,
+                exc,
+            )
+        except Exception:  # noqa: BLE001 - never propagate from the refresh task
+            logger.exception(
+                "group-sync failed during identity refresh (auth identity %s)",
+                auth_identity.id,
+            )
+
+
+def _pipeline_of(provider):
+    pipeline = getattr(provider, "pipeline", None)
+    return pipeline
+
+
+def _bind_groups_to_pipeline_state(provider, groups) -> None:
+    pipeline = _pipeline_of(provider)
+    if pipeline is None:
+        return
+    try:
+        pipeline.bind_state(GROUPS_STATE_KEY, groups)
+    except Exception:  # noqa: BLE001 - state is best effort
+        logger.exception("group-sync failed to bind groups to the pipeline state")
+
+
+def _consume_groups_from_pipeline_state(provider) -> list[str] | None:
+    pipeline = _pipeline_of(provider)
+    if pipeline is None:
+        return None
+    groups = pipeline.fetch_state(GROUPS_STATE_KEY)
+    if groups is None:
+        return None
+    try:
+        pipeline.bind_state(GROUPS_STATE_KEY, None)
+    except Exception:  # noqa: BLE001
+        logger.exception("group-sync failed to consume the pipeline groups state")
+    return groups
+
+
+def _login_user_id(pipeline):
+    """Resolve the user the pipeline is logging in, without raising."""
+    try:
+        user = pipeline.user
+    except Exception:  # noqa: BLE001
+        logger.exception("group-sync could not resolve the user from the pipeline")
+        return None
+    return getattr(user, "id", None)
+
+
+def _run_login_group_sync(provider) -> None:
+    if not GROUP_SYNC_ENABLED:
+        return
+    pipeline = _pipeline_of(provider)
+    if pipeline is None:
+        return
+    groups = _consume_groups_from_pipeline_state(provider)
+    if groups is None:
+        return
+
+    organization_id = getattr(pipeline.organization, "id", None)
+    user_id = _login_user_id(pipeline)
+    if organization_id is None or user_id is None:
+        return
+
+    from .group_sync import (
+        GroupSyncError,
+        apply_group_sync,
+        has_matching_org_role,
+        load_group_mapping,
+    )
+
+    try:
+        mapping = load_group_mapping(GROUP_MAPPING_FILE, GROUP_MAPPING_INLINE)
+        if mapping.deny_unmapped and not has_matching_org_role(mapping, groups):
+            logger.info(
+                "group-sync skipped during login (organization %s, user %s): "
+                "denyUnmapped is set and no orgRoles group matches (the login "
+                "itself was already gated at identity build time)",
+                organization_id,
+                user_id,
+            )
+            return
+        result = apply_group_sync(
+            organization_id=organization_id,
+            user_id=user_id,
+            mapping=mapping,
+            groups=groups,
+        )
+        _log_sync_result(result, organization_id, user_id, groups)
+    except GroupSyncError as exc:
+        # Expected configuration/claim problems were already surfaced at
+        # build_identity time; everything else is a runtime hiccup: log it and
+        # keep the login going, the next login or refresh retries the sync.
+        logger.warning(
+            "group-sync skipped during login (organization %s, user %s): %s",
+            organization_id,
+            user_id,
+            exc,
+        )
+    except Exception:  # noqa: BLE001 - a login must never fail because of a sync bug
+        logger.exception(
+            "group-sync failed during login (organization %s, user %s)",
+            organization_id,
+            user_id,
+        )
+
+
+def _run_refresh_group_sync(provider, auth_identity) -> None:
+    from . import constants
+    from .group_sync import (
+        apply_group_sync,
+        describe_groups,
+        extract_groups_claim,
+        has_matching_org_role,
+        load_group_mapping,
+        resolve_groups_for_login,
+        verify_jwt,
+    )
+
+    data = auth_identity.data or {}
+    organization_id = auth_identity.auth_provider.organization_id
+
+    source = GROUPS_CLAIM_SOURCE
+    if source == "id_token":
+        # After the token refresh, ``data`` carries the *new* id token from
+        # the refresh response (persisted by get_oauth_data). Like the access
+        # token, it is cryptographically verified against the JWKS before the
+        # claim is trusted.
+        new_id_token = data.get("id_token")
+        if not new_id_token:
+            # The IdP did not return an id token on refresh: skip the sync
+            # with a warning (raised and logged by the caller) instead of
+            # trusting a stale token.
+            raise GroupSyncConfigurationError(
+                "the token refresh response did not include an id token; "
+                "group synchronization was skipped"
+            )
+        if not constants.JWKS_ENDPOINT:
+            raise GroupSyncConfigurationError(
+                "OIDC_JWKS_ENDPOINT (or a discovery document exposing jwks_uri) "
+                "is required to verify the id token; group synchronization was skipped"
+            )
+        payload = verify_jwt(
+            new_id_token,
+            issuer=constants.ISSUER or "",
+            jwks_url=constants.JWKS_ENDPOINT,
+        )
+        groups = extract_groups_claim(payload, constants.GROUPS_CLAIM)
+    elif source == "userinfo":
+        userinfo = provider.get_user_info(data.get("access_token", ""))
+        groups = resolve_groups_for_login(userinfo=userinfo)
+    else:
+        groups = resolve_groups_for_login(access_token=data.get("access_token"))
+
+    mapping = load_group_mapping(GROUP_MAPPING_FILE, GROUP_MAPPING_INLINE)
+    if mapping.deny_unmapped and not has_matching_org_role(mapping, groups):
+        # Explicit rejection by the mapping: the token is valid and the claim
+        # present, but none of the user's groups maps to an organization
+        # role. Invalidate the identity (check_single_auth_identity treats
+        # IdentityNotValid as invalidation) and deliberately run no sync.
+        logger.warning(
+            "group-sync revoking access on refresh: denyUnmapped is set and none "
+            "of the user's groups %s matches an orgRoles entry (organization %s, "
+            "auth identity %s)",
+            describe_groups(groups),
+            organization_id,
+            auth_identity.id,
+        )
+        raise IdentityNotValid(
+            "The user's groups no longer map to any organization role; access "
+            "has been revoked by the group mapping."
+        )
+    result = apply_group_sync(
+        organization_id=organization_id,
+        user_id=auth_identity.user_id,
+        mapping=mapping,
+        groups=groups,
+    )
+    _log_sync_result(result, organization_id, auth_identity.user_id, groups)
+
+
+def _log_sync_result(result, organization_id, user_id, groups) -> None:
+    logger.info(
+        "group-sync finished for user %s in organization %s: %s",
+        user_id,
+        organization_id,
+        result.as_dict(),
+        extra={"organization_id": organization_id, "user_id": user_id, "groups": groups},
+    )
