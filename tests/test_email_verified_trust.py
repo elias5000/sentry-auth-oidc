@@ -16,7 +16,7 @@ from django.test import Client, RequestFactory
 from sentry.organizations.services.organization.serial import serialize_rpc_organization
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
-from sentry.testutils.silo import assume_test_silo_mode, no_silo_test
+from sentry.testutils.silo import assume_test_silo_mode, control_silo_test, no_silo_test
 
 import oidc.constants as constants
 import oidc.provider as provider_module
@@ -209,6 +209,7 @@ class NormalizeClaimTest(TestCase):
 # ---------------------------------------------------------------------------
 
 
+@control_silo_test
 class NewUserSignupFlowTest(TestCase):
     """Feeds the identity into Sentry's 26.11 ``AuthIdentityHandler`` exactly
     like the SSO pipeline does; the trust predicate evaluated here is the
@@ -301,7 +302,9 @@ class EmailTrustReceiverTest(TestCase):
             state={
                 "user": {
                     "sub": "sub-123",
-                    "email": state_email if state_email is not None else EMAIL,
+                    # The user's own address (the test framework user), as
+                    # the IdP would return it.
+                    "email": state_email if state_email is not None else self.user.email,
                     "email_verified": email_verified,
                 }
             },
@@ -318,7 +321,7 @@ class EmailTrustReceiverTest(TestCase):
         constants.OIDC_TRUST_EMAIL_VERIFIED = True
         # The identity email differs in case from the (lowercased) address —
         # the match must be case-insensitive.
-        self._fire_receiver(state_email=EMAIL.upper())
+        self._fire_receiver(state_email=self.user.email.upper())
         assert self.user_email.is_verified is True
 
     def test_no_mark_when_claim_false(self):

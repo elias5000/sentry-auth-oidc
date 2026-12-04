@@ -81,6 +81,16 @@ def mark_email_verified_from_idp(*, user_id, email) -> bool:
     """
     if not email:
         return False
-    from sentry.users.services.user import user_service
-
+    try:
+        from sentry.users.services.user.service import user_service
+    except ImportError:
+        # Different Sentry layout: announce once-visible degradation, never
+        # break the login or the refresh.
+        logger.warning(
+            "OIDC_TRUST_EMAIL_VERIFIED: the Sentry user service API is not "
+            "available in this version; skipping the email verification mark "
+            "(user %s)",
+            user_id,
+        )
+        return False
     return bool(user_service.verify_user_email(email=str(email), user_id=user_id))
