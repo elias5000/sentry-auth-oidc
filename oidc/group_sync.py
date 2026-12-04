@@ -50,10 +50,6 @@ _ORG_ROLE_RANK = {role: rank for rank, role in enumerate(ORG_ROLES)}
 _VALID_CLAIM_SOURCES = ("id_token", "userinfo", "access_token")
 
 
-def log_group_sync_action(*args: Any, **kwargs: Any) -> None:
-    logger.info(*args, **kwargs)
-
-
 @dataclass(frozen=True)
 class GroupMapping:
     """A validated group mapping document."""
@@ -293,6 +289,38 @@ def describe_groups(groups: list[str]) -> str:
     return ", ".join(sorted(set(groups))) or "(none)"
 
 
+def mapped_groups(mapping: GroupMapping, groups: list[str]) -> list[str]:
+    """The user's groups the mapping references (orgRoles and teams), for
+    logging: operators should not have the full group list of every user
+    repeated on every login."""
+    referenced = {group for group, _ in mapping.org_roles}
+    referenced.update(group for _, group, _ in mapping.teams)
+    return sorted(set(groups) & referenced)
+
+
+def log_sync_result(
+    result: GroupSyncResult,
+    *,
+    mapping: GroupMapping,
+    groups: list[str],
+    organization_id: int,
+    user_id: int,
+) -> None:
+    """The single INFO line per successful sync (the full user group list is
+    only available at DEBUG level in ``apply_group_sync``)."""
+    logger.info(
+        "group-sync finished for user %s in organization %s: %s",
+        user_id,
+        organization_id,
+        result.as_dict(),
+        extra={
+            "organization_id": organization_id,
+            "user_id": user_id,
+            "mappedGroups": mapped_groups(mapping, groups),
+        },
+    )
+
+
 class GroupSyncResult:
     """Summary of an applied group sync, for logging purposes."""
 
@@ -486,12 +514,13 @@ def apply_group_sync(
             data=orm_member.get_audit_log_data(),
         )
 
-    log_group_sync_action(
-        "group-sync applied for user %s in organization %s (groups: %s)",
+    # The result line (one INFO per sync) is written by the callers via
+    # log_sync_result(); here the full user group list is available on DEBUG.
+    logger.debug(
+        "group-sync applied for user %s in organization %s (all user groups: %s)",
         user_id,
         organization_id,
         describe_groups(groups),
-        extra={"groups": result.as_dict(), "organization_id": organization_id, "user_id": user_id},
     )
     return result
 

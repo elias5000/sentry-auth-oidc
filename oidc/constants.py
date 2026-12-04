@@ -48,5 +48,11 @@ JWKS_ENDPOINT = getattr(settings, "OIDC_JWKS_ENDPOINT", None) or JWKS_URI
 #: current login attempt.
 GROUPS_STATE_KEY = "oidc_group_sync_groups"
 
+# Trust the IdP's ``email_verified`` claim (off by default). When active the
+# provider is registered in Sentry's trusted-provider registry, so new users
+# no longer receive a confirmation email, and the user's own email address is
+# marked verified on login/refresh. See ``oidc/email_verified.py``.
+OIDC_TRUST_EMAIL_VERIFIED = getattr(settings, "OIDC_TRUST_EMAIL_VERIFIED", False)
+
 # Provider name for display in the Sentry UI.
 PROVIDER_NAME = getattr(settings, "OIDC_PROVIDER_NAME", None) or ISSUER or "OIDC"

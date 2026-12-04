@@ -23,12 +23,14 @@ from .constants import (
     GROUP_SYNC_ENABLED,
     GROUPS_CLAIM_SOURCE,
     GROUPS_STATE_KEY,
+    OIDC_TRUST_EMAIL_VERIFIED,
     PROVIDER_NAME,
     SCOPE,
     TOKEN_ENDPOINT,
     USERINFO_ENDPOINT,
     USERINFO_NAME_CLAIM,
 )
+from .email_verified import mark_email_verified_from_idp, normalize_email_verified
 from .exceptions import GroupSyncConfigurationError, GroupSyncError
 from .views import FetchUser, oidc_configure_view
 
@@ -131,12 +133,26 @@ class OIDCProvider(OAuth2Provider):
         # account-unique sub key.
         user_id = MigratingIdentityId(id=user_data["sub"], legacy_id=user_data["email"])
 
+        # Normalize to a real bool (some IdPs, e.g. Keycloak, deliver the
+        # claim as the string "true"/"false"); Sentry's trusted-provider
+        # check compares with `is True`, so the normalized value must go
+        # into the identity.
+        email_verified = normalize_email_verified(user_info.get("email_verified"))
+        data = self.get_oauth_data(data)
+        if OIDC_TRUST_EMAIL_VERIFIED:
+            # Persist the normalized claim in the identity data, which is the
+            # only part of the identity Sentry carries into the periodic
+            # identity refresh — the refresh can then honor the claim for
+            # existing users' email addresses (nothing is claimed when it
+            # was false; absence is read as "not verified").
+            data["email_verified"] = email_verified
+
         identity = {
             "id": user_id,
             "email": user_info.get("email"),
             "name": user_info.get(USERINFO_NAME_CLAIM),
-            "data": self.get_oauth_data(data),
-            "email_verified": user_info.get("email_verified"),
+            "data": data,
+            "email_verified": email_verified,
         }
 
         if GROUP_SYNC_ENABLED:
@@ -171,11 +187,11 @@ class OIDCProvider(OAuth2Provider):
 
             if mapping.deny_unmapped and not group_sync.has_matching_org_role(mapping, groups):
                 # Explicit access denial by the mapping: none of the user's
-                # groups maps to an organization role.
-                logger.info(
-                    "group-sync denied the login: denyUnmapped is set and none of the "
-                    "user's groups %s matches an orgRoles entry",
-                    group_sync.describe_groups(groups),
+                # groups maps to an organization role. (No group list in the
+                # log: that data is not needed to act on the denial.)
+                logger.warning(
+                    "group-sync denied the login: denyUnmapped is set and none of "
+                    "the user's groups matches an orgRoles entry"
                 )
                 raise IdentityNotValid(
                     "Your user's identity provider groups do not grant access to "
@@ -208,6 +224,7 @@ class OIDCProvider(OAuth2Provider):
 
     def refresh_identity(self, auth_identity):
         super().refresh_identity(auth_identity)
+        _mark_refresh_email_verified(auth_identity)
         if not GROUP_SYNC_ENABLED:
             return
 
@@ -233,9 +250,52 @@ class OIDCProvider(OAuth2Provider):
             )
 
 
+def _mark_refresh_email_verified(auth_identity) -> None:
+    """Verify the user's email if a trusted claim was recorded at login.
+
+    Independent from the group synchronization. The claim is honored only
+    when it is actually available — ``build_identity`` persists the
+    normalized claim into the identity data when the feature is enabled, and
+    the periodic refresh only carries that data. Failures here must never
+    invalidate the refreshed identity.
+    """
+    if not OIDC_TRUST_EMAIL_VERIFIED:
+        return
+    try:
+        data = auth_identity.data or {}
+        if data.get("email_verified") is not True:
+            # No claim recorded (feature off at the login time, or IdP said
+            # unverified): nothing to verify on this path.
+            return
+        user_id = auth_identity.user_id
+        email = auth_identity.user.email
+    except Exception:  # noqa: BLE001 - the mark is best effort
+        logger.debug("email_verified mark skipped during identity refresh (no usable identity)")
+        return
+    try:
+        if mark_email_verified_from_idp(user_id=user_id, email=email):
+            logger.info(
+                "the trusted IdP email_verified claim marked the user's email "
+                "verified (identity refresh, user %s)",
+                user_id,
+            )
+    except Exception:  # noqa: BLE001 - never propagate from the refresh task
+        logger.exception(
+            "email_verified mark failed during identity refresh (user %s)",
+            user_id,
+        )
+
+
 def _pipeline_of(provider):
     pipeline = getattr(provider, "pipeline", None)
     return pipeline
+
+
+def _peek_groups_from_pipeline_state(provider) -> list[str] | None:
+    pipeline = _pipeline_of(provider)
+    if pipeline is None:
+        return None
+    return pipeline.fetch_state(GROUPS_STATE_KEY)
 
 
 def _bind_groups_to_pipeline_state(provider, groups) -> None:
@@ -263,12 +323,16 @@ def _consume_groups_from_pipeline_state(provider) -> list[str] | None:
 
 
 def _login_user_id(pipeline):
-    """Resolve the user the pipeline is logging in, without raising."""
-    try:
-        user = pipeline.user
-    except Exception:  # noqa: BLE001
-        logger.exception("group-sync could not resolve the user from the pipeline")
-        return None
+    """Resolve the user the pipeline is logging in, without raising.
+
+    Newer Sentry versions (26.11) do not expose a ``user`` attribute on the
+    pipeline object (``AuthHelper``); there, ``None`` is returned and the
+    caller hands the sync over to the ``user_logged_in`` receiver (which runs
+    with the authenticated user available and is guaranteed by Sentry's
+    login paths to fire after every SSO login via ``auth.login``). An email
+    based identity attribution on this path is deliberately NOT performed.
+    """
+    user = getattr(pipeline, "user", None)
     return getattr(user, "id", None)
 
 
@@ -278,13 +342,24 @@ def _run_login_group_sync(provider) -> None:
     pipeline = _pipeline_of(provider)
     if pipeline is None:
         return
-    groups = _consume_groups_from_pipeline_state(provider)
+    # Peek without consuming: the groups are consumed only after a
+    # successful sync, so on every other outcome (no resolvable user,
+    # denied-by-mapping, transient sync error) the user_logged_in receiver —
+    # or a later login — can still pick them up.
+    groups = _peek_groups_from_pipeline_state(provider)
     if groups is None:
         return
 
     organization_id = getattr(pipeline.organization, "id", None)
     user_id = _login_user_id(pipeline)
     if organization_id is None or user_id is None:
+        # Not an error condition on modern Sentry: the receiver covers this
+        # login (see _login_user_id).
+        logger.debug(
+            "group-sync deferring to the user_logged_in receiver "
+            "(organization %s): the pipeline does not expose the user",
+            organization_id,
+        )
         return
 
     from .group_sync import (
@@ -292,12 +367,13 @@ def _run_login_group_sync(provider) -> None:
         apply_group_sync,
         has_matching_org_role,
         load_group_mapping,
+        log_sync_result,
     )
 
     try:
         mapping = load_group_mapping(GROUP_MAPPING_FILE, GROUP_MAPPING_INLINE)
         if mapping.deny_unmapped and not has_matching_org_role(mapping, groups):
-            logger.info(
+            logger.warning(
                 "group-sync skipped during login (organization %s, user %s): "
                 "denyUnmapped is set and no orgRoles group matches (the login "
                 "itself was already gated at identity build time)",
@@ -311,7 +387,16 @@ def _run_login_group_sync(provider) -> None:
             mapping=mapping,
             groups=groups,
         )
-        _log_sync_result(result, organization_id, user_id, groups)
+        # Consume the state only now, i.e. iff the sync actually ran: the
+        # user_logged_in receiver must not sync a second time.
+        _consume_groups_from_pipeline_state(provider)
+        log_sync_result(
+            result,
+            mapping=mapping,
+            groups=groups,
+            organization_id=organization_id,
+            user_id=user_id,
+        )
     except GroupSyncError as exc:
         # Expected configuration/claim problems were already surfaced at
         # build_identity time; everything else is a runtime hiccup: log it and
@@ -334,10 +419,10 @@ def _run_refresh_group_sync(provider, auth_identity) -> None:
     from . import constants
     from .group_sync import (
         apply_group_sync,
-        describe_groups,
         extract_groups_claim,
         has_matching_org_role,
         load_group_mapping,
+        log_sync_result,
         resolve_groups_for_login,
         verify_jwt,
     )
@@ -385,9 +470,8 @@ def _run_refresh_group_sync(provider, auth_identity) -> None:
         # IdentityNotValid as invalidation) and deliberately run no sync.
         logger.warning(
             "group-sync revoking access on refresh: denyUnmapped is set and none "
-            "of the user's groups %s matches an orgRoles entry (organization %s, "
+            "of the user's groups matches an orgRoles entry (organization %s, "
             "auth identity %s)",
-            describe_groups(groups),
             organization_id,
             auth_identity.id,
         )
@@ -401,14 +485,10 @@ def _run_refresh_group_sync(provider, auth_identity) -> None:
         mapping=mapping,
         groups=groups,
     )
-    _log_sync_result(result, organization_id, auth_identity.user_id, groups)
-
-
-def _log_sync_result(result, organization_id, user_id, groups) -> None:
-    logger.info(
-        "group-sync finished for user %s in organization %s: %s",
-        user_id,
-        organization_id,
-        result.as_dict(),
-        extra={"organization_id": organization_id, "user_id": user_id, "groups": groups},
+    log_sync_result(
+        result,
+        mapping=mapping,
+        groups=groups,
+        organization_id=organization_id,
+        user_id=auth_identity.user_id,
     )

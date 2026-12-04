@@ -8,17 +8,18 @@ logger = logging.getLogger("sentry.auth.oidc")
 
 
 def on_sso_user_logged_in(sender, request=None, user=None, **kwargs):
-    """Finish the group sync for logins that bypass ``update_identity``.
+    """Finish the group sync for logins that bypass ``update_identity`` and,
+    with ``OIDC_TRUST_EMAIL_VERIFIED``, mark the user's email as verified
+    from the trusted IdP claim.
 
     New accounts (created during the login) and logins interrupted by a
     two-factor challenge never pass through ``update_identity``; for them
     this receiver runs the sync right after the login is finalized. It is a
-    no-op when group synchronization is disabled or when the current request
-    is not the tail of an SSO login pipeline (e.g. a plain password login).
+    no-op when the current request is not the tail of an SSO login pipeline
+    (e.g. a plain password login); the group-sync part additionally no-ops
+    when group synchronization is disabled.
     """
     try:
-        if not _group_sync_enabled():
-            return
         if request is None or user is None or user.id is None:
             return
         if getattr(user, "is_authenticated", False) is False:
@@ -29,11 +30,22 @@ def on_sso_user_logged_in(sender, request=None, user=None, **kwargs):
             GROUP_MAPPING_INLINE,
             GROUPS_STATE_KEY,
         )
-        from .group_sync import apply_group_sync, has_matching_org_role, load_group_mapping
 
         helper = _get_auth_helper_for_request(request)
         if helper is None:
             return
+
+        _verify_email_from_idp_state(user, helper)
+
+        if not _group_sync_enabled():
+            return
+
+        from .group_sync import (
+            apply_group_sync,
+            has_matching_org_role,
+            load_group_mapping,
+            log_sync_result,
+        )
 
         groups = helper.fetch_state(GROUPS_STATE_KEY)
         if groups is None:
@@ -60,7 +72,7 @@ def on_sso_user_logged_in(sender, request=None, user=None, **kwargs):
         if mapping.deny_unmapped and not has_matching_org_role(mapping, groups):
             # Such a login was already rejected at build_identity; never sync
             # a state that is supposed to be denied. Consume the state and bail.
-            logger.info(
+            logger.warning(
                 "group-sync skipped (user_logged_in receiver): denyUnmapped is set "
                 "and no orgRoles group matches for user %s",
                 user.id,
@@ -76,12 +88,12 @@ def on_sso_user_logged_in(sender, request=None, user=None, **kwargs):
             mapping=mapping,
             groups=groups,
         )
-        logger.info(
-            "group-sync finished for user %s in organization %s: %s",
-            user.id,
-            organization_id,
-            result.as_dict(),
-            extra={"organization_id": organization_id, "user_id": user.id, "groups": groups},
+        log_sync_result(
+            result,
+            mapping=mapping,
+            groups=groups,
+            organization_id=organization_id,
+            user_id=user.id,
         )
 
         # Consume the state so a later login in the same session (e.g. after
@@ -98,6 +110,33 @@ def _group_sync_enabled() -> bool:
     from . import constants
 
     return bool(constants.GROUP_SYNC_ENABLED)
+
+
+def _verify_email_from_idp_state(user, helper) -> None:
+    """Mark the user's email verified from the trusted IdP claim.
+
+    Runs for every SSO login with ``OIDC_TRUST_EMAIL_VERIFIED`` active —
+    independent from the group synchronization (the call precedes its
+    feature gate). The pipeline state's ``user`` entry is the identity
+    ``build_identity`` produced, which carries the normalized
+    ``email_verified`` claim and the IdP address it applies to.
+    """
+    from .constants import OIDC_TRUST_EMAIL_VERIFIED
+    from .email_verified import mark_email_verified_from_idp
+
+    if not OIDC_TRUST_EMAIL_VERIFIED:
+        return
+    try:
+        identity = helper.fetch_state("user") or {}
+    except Exception:  # noqa: BLE001 - unreadable state: no mark
+        return
+    if identity.get("email_verified") is not True or not identity.get("email"):
+        return
+    if mark_email_verified_from_idp(user_id=user.id, email=identity["email"]):
+        logger.info(
+            "the trusted IdP email_verified claim marked the user's email verified (user %s)",
+            user.id,
+        )
 
 
 def _get_auth_helper_for_request(request):
@@ -134,3 +173,12 @@ class Config(AppConfig):
         # flag itself, so toggling the setting does not require an app reload
         # of the registration.
         user_logged_in.connect(on_sso_user_logged_in, weak=False)
+
+        # Register the provider in Sentry's trusted-provider registry so the
+        # IdP's email_verified claim suppresses the signup confirmation email
+        # (new accounts) — existing accounts are covered by the receiver.
+        from . import constants
+        from .email_verified import trust_oidc_email_verified_claims
+
+        if constants.OIDC_TRUST_EMAIL_VERIFIED:
+            trust_oidc_email_verified_claims()

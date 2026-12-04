@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import tempfile
 
@@ -198,6 +199,33 @@ class FakePipeline:
         return self.state.get(key)
 
 
+class PipelineWithoutUser:
+    """Like FakePipeline, but shaped like Sentry 26.11: the pipeline object
+    (AuthHelper) has no ``user`` attribute at all."""
+
+    def __init__(self, organization=None, state=None):
+        self.organization = organization
+        self.state = state if state is not None else {}
+
+    def bind_state(self, key, value):
+        self.state[key] = value
+
+    def fetch_state(self, key):
+        return self.state.get(key)
+
+
+class _RecordingHandler(logging.Handler):
+    """Collect emitted log records (pytest's caplog is not available in
+    unittest-style test cases)."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
 class _GroupSyncCaseBase(TestCase):
     """Shared DB fixture: organization user in two teams (role: member)."""
 
@@ -352,6 +380,107 @@ class GroupSyncProviderTest(_GroupSyncCaseBase):
         pipeline.bind_state(constants.GROUPS_STATE_KEY, ["random-group"])
         provider.update_identity({}, {})
         assert self._member_slugs() == ["alpha", "beta"]
+
+    def test_26_11_pipeline_handoffs_sync_to_user_logged_in_receiver(self):
+        # Sentry 26.11 pipeline objects (AuthHelper) have no `user` attribute
+        # and no email-based fallback is attempted on this path, so
+        # update_identity must quietly (DEBUG only) leave the groups in the
+        # pipeline state for the user_logged_in receiver, which applies the
+        # sync and consumes the state — exactly one sync per login.
+        import sentry.auth.helper as auth_helper_module
+
+        from oidc.apps import on_sso_user_logged_in
+
+        provider, pipeline = self._make_provider(mapping_doc=_mapping_doc(teams=MAPPING_TEAMS))
+        state = self._login_state(groups=("developers", "noise-a", "noise-b"))
+        identity = provider.build_identity(state)
+
+        no_user_pipeline = PipelineWithoutUser(organization=self.organization, state=pipeline.state)
+        # The pipeline state Sentry stores alongside the groups key (the
+        # receiver sanity-checks it against the logged-in user).
+        no_user_pipeline.bind_state("user", state["user"])
+        provider.pipeline = no_user_pipeline
+
+        logger = logging.getLogger("sentry.auth.oidc")
+        old_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        handler = _RecordingHandler()
+        logger.addHandler(handler)
+        try:
+            # Leg 1 — the update_identity path (runs before django's login):
+            # no user resolvable there, so no sync; the state is preserved
+            # for the receiver and the hand-off is logged at DEBUG at most.
+            provider.update_identity(identity, {})
+            assert self._member_slugs() == ["alpha", "beta"]
+            assert no_user_pipeline.fetch_state(constants.GROUPS_STATE_KEY) == [
+                "developers",
+                "noise-a",
+                "noise-b",
+            ]
+            handoff_notes = [
+                r for r in handler.records if "user_logged_in receiver" in r.getMessage()
+            ]
+            assert len(handoff_notes) == 1
+            assert all(r.levelno <= logging.DEBUG for r in handoff_notes)
+            assert not [r for r in handler.records if r.levelno >= logging.WARNING]
+
+            # Leg 2 — the receiver (Sentry fires user_logged_in via auth.login
+            # after every SSO login, 26.11 included; the pipeline object is
+            # retrieved from the request the same way the real signal
+            # delivery would).
+            with _swap_attr(
+                auth_helper_module.AuthHelper,
+                "get_for_request",
+                staticmethod(lambda request: no_user_pipeline),
+            ):
+                on_sso_user_logged_in(None, request=object(), user=self.user)
+            assert self._member_slugs() == ["alpha"]
+            # The receiver consumed the state after the sync: no second sync
+            # can run for this login.
+            assert no_user_pipeline.fetch_state(constants.GROUPS_STATE_KEY) is None
+            # Exactly one INFO sync-result line for the whole login, listing
+            # only the mapped groups; unmapped groups appear at most on DEBUG
+            # (the full-list detail line).
+            sync_lines = [
+                r
+                for r in handler.records
+                if r.levelno == logging.INFO and "group-sync finished" in r.getMessage()
+            ]
+            assert len(sync_lines) == 1
+            assert getattr(sync_lines[0], "mappedGroups", None) == ["developers"]
+            assert all(
+                "noise-a" not in r.getMessage()
+                for r in handler.records
+                if r.levelno >= logging.INFO
+            )
+            assert not [r for r in handler.records if r.levelno >= logging.ERROR]
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+
+    def test_receiver_applies_sync_with_authenticated_user(self):
+        # Exercise the user_logged_in receiver directly (it runs with the
+        # logged-in user available, covering logins the update_identity path
+        # could not resolve).
+        import sentry.auth.helper as auth_helper_module
+
+        from oidc.apps import on_sso_user_logged_in
+
+        self._make_provider(mapping_doc=_mapping_doc(teams=MAPPING_TEAMS))
+        fake_pipeline = FakePipeline(user=self.user, organization=self.organization)
+        fake_pipeline.state[constants.GROUPS_STATE_KEY] = ["developers"]
+        fake_pipeline.state["user"] = {"email": self.user.email, "sub": "s"}
+
+        with _swap_attr(
+            auth_helper_module.AuthHelper,
+            "get_for_request",
+            staticmethod(lambda request: fake_pipeline),
+        ):
+            on_sso_user_logged_in(None, request=object(), user=self.user)
+
+        assert self._member_slugs() == ["alpha"]
+        # The receiver consumed the state after the sync.
+        assert fake_pipeline.fetch_state(constants.GROUPS_STATE_KEY) is None
 
     def test_empty_claim_still_fullsyncs_membership_down(self):
         provider, _ = self._make_provider(mapping_doc=_mapping_doc(teams=MAPPING_TEAMS))
